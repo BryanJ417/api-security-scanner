@@ -1,7 +1,5 @@
 import { useState } from 'react';
-import { Shield, AlertTriangle, Activity, Zap, CheckCircle, BarChart3, FileText } from 'lucide-react';
-
-const API_BASE_URL = 'http://localhost:8000';
+import { Shield, AlertTriangle, Activity, Zap, CheckCircle, BarChart3, FileText, MinusCircle } from 'lucide-react';
 
 interface VulnerabilitySummary {
   total: number;
@@ -16,6 +14,7 @@ interface Vulnerability {
   id: string;
   title: string;
   severity: string;
+  confidence: 'firm' | 'tentative';
   description: string;
   endpoint: string;
   evidence: string;
@@ -26,14 +25,38 @@ interface ScanResult {
   scan_id: string;
   timestamp: string;
   target: string;
-  api_type: string;
   duration: string;
   summary: VulnerabilitySummary;
   vulnerabilities: Vulnerability[];
-  endpoints_tested: number;
+  warnings: string[];
+  endpoints_found: number;
   requests_sent: number;
-  payloads_generated: number;
+  payloads_sent: number;
 }
+
+const COVERAGE = [
+  { risk: 'API1: Broken Object Level Authorization', check: 'Partial: reads objects by numeric ID; ownership needs manual review' },
+  { risk: 'API2: Broken Authentication', check: 'Partial: open sensitive-looking paths, invalid credentials accepted' },
+  { risk: 'API3: Broken Object Property Level Authorization', check: 'Partial: mass assignment, only when write tests are on' },
+  { risk: 'API4: Unrestricted Resource Consumption', check: 'Partial: one burst of 50 requests' },
+  { risk: 'API5: Broken Function Level Authorization', check: null },
+  { risk: 'API6: Unrestricted Access to Sensitive Business Flows', check: null },
+  { risk: 'API7: Server Side Request Forgery', check: null },
+  { risk: 'API8: Security Misconfiguration', check: 'Partial: stack traces in error responses' },
+  { risk: 'API9: Improper Inventory Management', check: null },
+  { risk: 'API10: Unsafe Consumption of APIs', check: null },
+  { risk: 'Injection (API8 in the 2019 list)', check: 'Partial: SQL errors and shell output through the q parameter' }
+];
+
+// FastAPI returns a string for errors raised by the app and a list for invalid input.
+const errorMessage = async (response: Response) => {
+  const body = await response.json().catch(() => null);
+  if (typeof body?.detail === 'string') return body.detail;
+  if (Array.isArray(body?.detail)) {
+    return body.detail.map((d: { msg: string }) => d.msg.replace('Value error, ', '')).join('; ');
+  }
+  return `Scan failed: HTTP ${response.status}`;
+};
 
 const VulnerabilityBadge = ({ severity }: { severity: string }) => {
   const colors: Record<string, string> = {
@@ -54,56 +77,47 @@ const VulnerabilityBadge = ({ severity }: { severity: string }) => {
 export default function APISecurityScanner() {
   const [activeTab, setActiveTab] = useState('scanner');
   const [targetUrl, setTargetUrl] = useState('');
-  const [apiType, setApiType] = useState('rest');
   const [authType, setAuthType] = useState('none');
   const [authToken, setAuthToken] = useState('');
+  const [apiKeyHeader, setApiKeyHeader] = useState('X-API-Key');
+  const [authorized, setAuthorized] = useState(false);
+  const [allowWrites, setAllowWrites] = useState(false);
+  const [skipTls, setSkipTls] = useState(false);
   const [scanning, setScanning] = useState(false);
-  const [scanProgress, setScanProgress] = useState(0);
   const [scanResults, setScanResults] = useState<ScanResult | null>(null);
   const [scanHistory, setScanHistory] = useState<ScanResult[]>([]);
   const [error, setError] = useState<string | null>(null);
 
   const executeScan = async () => {
     setScanning(true);
-    setScanProgress(0);
     setScanResults(null);
     setError(null);
 
-    // Simulate progress updates
-    const progressInterval = setInterval(() => {
-      setScanProgress(prev => {
-        if (prev >= 90) return prev;
-        return prev + 10;
-      });
-    }, 500);
-
     try {
-      // Call the REAL backend API
-      const response = await fetch(`${API_BASE_URL}/api/scan`, {
+      const response = await fetch('/api/scan', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
           target_url: targetUrl,
-          api_type: apiType,
           auth_type: authType,
-          auth_token: authToken || null
+          auth_token: authType === 'none' ? null : authToken,
+          api_key_header: apiKeyHeader,
+          authorized,
+          allow_writes: allowWrites,
+          verify_tls: !skipTls
         })
       });
 
-      clearInterval(progressInterval);
-      setScanProgress(100);
-
       if (!response.ok) {
-        throw new Error(`Scan failed: ${response.statusText}`);
+        throw new Error(await errorMessage(response));
       }
 
       const result: ScanResult = await response.json();
       setScanResults(result);
       setScanHistory((prev) => [result, ...prev]);
     } catch (err) {
-      clearInterval(progressInterval);
       setError(err instanceof Error ? err.message : 'Scan failed');
       console.error('Scan error:', err);
     } finally {
@@ -122,7 +136,7 @@ export default function APISecurityScanner() {
             </div>
             <div>
               <h1 className="text-3xl font-bold text-gray-900">API Security Scanner</h1>
-              <p className="text-gray-600">Automated OWASP API Top 10 vulnerability detection</p>
+              <p className="text-gray-600">Automated checks for some of the OWASP API Top 10 risks</p>
             </div>
           </div>
         </div>
@@ -180,31 +194,25 @@ export default function APISecurityScanner() {
                 <div className="flex items-center justify-between mb-4">
                   <CheckCircle className="w-8 h-8" />
                   <span className="text-3xl font-bold">
-                    {scanHistory.reduce((sum, s) => sum + s.endpoints_tested, 0)}
+                    {scanHistory.reduce((sum, s) => sum + s.endpoints_found, 0)}
                   </span>
                 </div>
-                <div className="text-sm font-medium opacity-90">Endpoints Tested</div>
+                <div className="text-sm font-medium opacity-90">Endpoints Found</div>
               </div>
             </div>
 
             <div className="bg-white rounded-lg shadow-sm border border-gray-200 p-6">
               <h3 className="text-lg font-bold text-gray-900 mb-4">OWASP API Top 10 Coverage</h3>
               <div className="space-y-3">
-                {[
-                  'API1: Broken Object Level Authorization',
-                  'API2: Broken Authentication',
-                  'API3: Broken Object Property Level Authorization',
-                  'API4: Unrestricted Resource Consumption',
-                  'API5: Broken Function Level Authorization',
-                  'API6: Unrestricted Access to Sensitive Business Flows',
-                  'API7: Server Side Request Forgery',
-                  'API8: Security Misconfiguration',
-                  'API9: Improper Inventory Management',
-                  'API10: Unsafe Consumption of APIs'
-                ].map((item, idx) => (
-                  <div key={idx} className="flex items-center gap-3">
-                    <CheckCircle className="w-5 h-5 text-green-500 flex-shrink-0" />
-                    <span className="text-sm text-gray-700">{item}</span>
+                {COVERAGE.map(({ risk, check }) => (
+                  <div key={risk} className="flex items-start gap-3">
+                    {check
+                      ? <CheckCircle className="w-5 h-5 text-blue-500 flex-shrink-0" />
+                      : <MinusCircle className="w-5 h-5 text-gray-400 flex-shrink-0" />}
+                    <div className="text-sm">
+                      <div className="text-gray-700">{risk}</div>
+                      <div className="text-gray-500">{check ?? 'Not covered'}</div>
+                    </div>
                   </div>
                 ))}
               </div>
@@ -230,49 +238,30 @@ export default function APISecurityScanner() {
                     type="text"
                     value={targetUrl}
                     onChange={(e) => setTargetUrl(e.target.value)}
-                    placeholder="https://jsonplaceholder.typicode.com"
+                    placeholder="http://localhost:8001"
                     className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent"
                     disabled={scanning}
                   />
                   <p className="text-xs text-gray-500 mt-1">
-                    Try: https://jsonplaceholder.typicode.com or https://reqres.in/api
+                    Base URL of an API you own or have written permission to test. When the scanner runs in Docker, use host.docker.internal instead of localhost.
                   </p>
                 </div>
 
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                  <div>
-                    <label className="block text-sm font-medium text-gray-700 mb-2">
-                      API Type
-                    </label>
-                    <select
-                      value={apiType}
-                      onChange={(e) => setApiType(e.target.value)}
-                      className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500"
-                      disabled={scanning}
-                    >
-                      <option value="rest">REST API</option>
-                      <option value="graphql">GraphQL</option>
-                      <option value="soap">SOAP</option>
-                    </select>
-                  </div>
-
-                  <div>
-                    <label className="block text-sm font-medium text-gray-700 mb-2">
-                      Authentication Type
-                    </label>
-                    <select
-                      value={authType}
-                      onChange={(e) => setAuthType(e.target.value)}
-                      className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500"
-                      disabled={scanning}
-                    >
-                      <option value="none">None</option>
-                      <option value="bearer">Bearer Token</option>
-                      <option value="basic">Basic Auth</option>
-                      <option value="apikey">API Key</option>
-                      <option value="oauth2">OAuth 2.0</option>
-                    </select>
-                  </div>
+                <div>
+                  <label className="block text-sm font-medium text-gray-700 mb-2">
+                    Authentication Type
+                  </label>
+                  <select
+                    value={authType}
+                    onChange={(e) => setAuthType(e.target.value)}
+                    className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500"
+                    disabled={scanning}
+                  >
+                    <option value="none">None</option>
+                    <option value="bearer">Bearer / OAuth 2.0 access token</option>
+                    <option value="basic">Basic Auth</option>
+                    <option value="apikey">API Key</option>
+                  </select>
                 </div>
 
                 {authType !== 'none' && (
@@ -284,17 +273,50 @@ export default function APISecurityScanner() {
                       type="password"
                       value={authToken}
                       onChange={(e) => setAuthToken(e.target.value)}
-                      placeholder="Enter token or credentials"
+                      placeholder={authType === 'basic' ? 'username:password' : 'Token or key'}
                       className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500"
                       disabled={scanning}
                     />
                   </div>
                 )}
 
+                {authType === 'apikey' && (
+                  <div>
+                    <label className="block text-sm font-medium text-gray-700 mb-2">
+                      API Key Header
+                    </label>
+                    <input
+                      type="text"
+                      value={apiKeyHeader}
+                      onChange={(e) => setApiKeyHeader(e.target.value)}
+                      className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500"
+                      disabled={scanning}
+                    />
+                  </div>
+                )}
+
+                <div className="space-y-2 text-sm text-gray-700">
+                  {[
+                    { label: 'Run write tests. Sends PATCH requests that may change data on the target.', value: allowWrites, set: setAllowWrites },
+                    { label: 'Skip TLS certificate verification (self-signed test servers).', value: skipTls, set: setSkipTls },
+                    { label: 'I am authorized to test this target.', value: authorized, set: setAuthorized }
+                  ].map(option => (
+                    <label key={option.label} className="flex items-center gap-2">
+                      <input
+                        type="checkbox"
+                        checked={option.value}
+                        onChange={(e) => option.set(e.target.checked)}
+                        disabled={scanning}
+                      />
+                      {option.label}
+                    </label>
+                  ))}
+                </div>
+
                 <div className="flex gap-3 pt-4">
                   <button
                     onClick={executeScan}
-                    disabled={!targetUrl || scanning}
+                    disabled={!targetUrl || !authorized || scanning}
                     className="flex-1 bg-blue-600 text-white px-6 py-3 rounded-lg font-semibold hover:bg-blue-700 disabled:bg-gray-300 disabled:cursor-not-allowed transition-colors flex items-center justify-center gap-2"
                   >
                     {scanning ? (
@@ -324,25 +346,8 @@ export default function APISecurityScanner() {
             )}
 
             {scanning && (
-              <div className="bg-white rounded-lg shadow-sm border border-gray-200 p-6">
-                <div className="space-y-3">
-                  <div className="flex items-center justify-between text-sm">
-                    <span className="font-medium text-gray-700">Scan Progress</span>
-                    <span className="font-bold text-blue-600">{scanProgress}%</span>
-                  </div>
-                  <div className="w-full bg-gray-200 rounded-full h-3 overflow-hidden">
-                    <div
-                      className="bg-gradient-to-r from-blue-500 to-blue-600 h-full transition-all duration-500 ease-out"
-                      style={{ width: `${scanProgress}%` }}
-                    />
-                  </div>
-                  <p className="text-sm text-gray-600">
-                    {scanProgress < 30 && "Discovering endpoints..."}
-                    {scanProgress >= 30 && scanProgress < 60 && "Testing authentication..."}
-                    {scanProgress >= 60 && scanProgress < 90 && "Fuzzing for vulnerabilities..."}
-                    {scanProgress >= 90 && "Compiling results..."}
-                  </p>
-                </div>
+              <div className="bg-white rounded-lg shadow-sm border border-gray-200 p-6 text-sm text-gray-600">
+                Scan running. Results appear when it finishes; a slow target can take up to four minutes.
               </div>
             )}
 
@@ -351,8 +356,8 @@ export default function APISecurityScanner() {
                 <div className="bg-white rounded-lg shadow-sm border border-gray-200 p-4">
                   <div className="grid grid-cols-3 gap-4 text-sm">
                     <div>
-                      <span className="text-gray-600">Endpoints Tested:</span>
-                      <span className="font-bold text-gray-900 ml-2">{scanResults.endpoints_tested}</span>
+                      <span className="text-gray-600">Endpoints Found:</span>
+                      <span className="font-bold text-gray-900 ml-2">{scanResults.endpoints_found}</span>
                     </div>
                     <div>
                       <span className="text-gray-600">Requests Sent:</span>
@@ -380,9 +385,18 @@ export default function APISecurityScanner() {
                   ))}
                 </div>
 
+                {scanResults.warnings.length > 0 && (
+                  <div className="bg-yellow-50 border border-yellow-200 rounded-lg p-4 text-sm text-yellow-800">
+                    <div className="font-semibold mb-1">Scan warnings</div>
+                    <ul className="list-disc ml-5">
+                      {scanResults.warnings.map(warning => <li key={warning}>{warning}</li>)}
+                    </ul>
+                  </div>
+                )}
+
                 {scanResults.vulnerabilities.length > 0 ? (
                   <div className="bg-white rounded-lg shadow-sm border border-gray-200 p-6">
-                    <h3 className="text-lg font-bold text-gray-900 mb-4">Detected Vulnerabilities</h3>
+                    <h3 className="text-lg font-bold text-gray-900 mb-4">Findings</h3>
                     <div className="space-y-4">
                       {scanResults.vulnerabilities.map((vuln, idx) => (
                         <div key={idx} className="border border-gray-200 rounded-lg p-4">
@@ -391,7 +405,9 @@ export default function APISecurityScanner() {
                               <AlertTriangle className="w-5 h-5 text-orange-500 flex-shrink-0" />
                               <div>
                                 <h4 className="font-semibold text-gray-900">{vuln.title}</h4>
-                                <p className="text-sm text-gray-500">{vuln.id}</p>
+                                <p className="text-sm text-gray-500">
+                                  {vuln.id} • {vuln.confidence === 'firm' ? 'demonstrated by the response' : 'needs manual review'}
+                                </p>
                               </div>
                             </div>
                             <VulnerabilityBadge severity={vuln.severity} />
@@ -418,9 +434,9 @@ export default function APISecurityScanner() {
                 ) : (
                   <div className="bg-green-50 border border-green-200 rounded-lg p-6 text-center">
                     <CheckCircle className="w-12 h-12 text-green-500 mx-auto mb-3" />
-                    <h3 className="text-lg font-bold text-green-900 mb-2">No Vulnerabilities Found!</h3>
+                    <h3 className="text-lg font-bold text-green-900 mb-2">No Findings</h3>
                     <p className="text-green-700">
-                      The target API passed all OWASP API Top 10 security checks.
+                      None of the checks reported a problem. This does not show that the API is secure.
                     </p>
                   </div>
                 )}
@@ -456,7 +472,7 @@ export default function APISecurityScanner() {
                           {new Date(scan.timestamp).toLocaleString()} • {scan.duration}
                         </div>
                         <div className="text-xs text-gray-500 mt-1">
-                          {scan.requests_sent} requests • {scan.endpoints_tested} endpoints tested
+                          {scan.requests_sent} requests • {scan.endpoints_found} endpoints found
                         </div>
                       </div>
                       <div className="flex gap-2">
